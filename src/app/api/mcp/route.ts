@@ -9,19 +9,66 @@ function authenticate(request: NextRequest): boolean {
   return auth.replace(/^Bearer\s+/i, "") === apiKey;
 }
 
-export async function GET(request: NextRequest) {
-  if (!authenticate(request)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  return NextResponse.json({ name: "preview-host", version: "0.1.0", tools: toolDefinitions });
+type JsonRpcRequest = {
+  jsonrpc: "2.0";
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+};
+
+function rpcResult(id: string | number | null | undefined, result: unknown) {
+  return NextResponse.json({ jsonrpc: "2.0", id: id ?? null, result });
+}
+
+function rpcError(id: string | number | null | undefined, code: number, message: string) {
+  return NextResponse.json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
 }
 
 export async function POST(request: NextRequest) {
   if (!authenticate(request)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  let body: JsonRpcRequest;
   try {
-    const body = (await request.json()) as { tool: string; args?: Record<string, unknown> };
-    if (!body.tool) return NextResponse.json({ error: "Missing 'tool' in request body" }, { status: 400 });
-    const result = await handleToolCall(body.tool, body.args ?? {});
-    return NextResponse.json(result);
-  } catch (err) {
-    return NextResponse.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+    body = await request.json();
+  } catch {
+    return rpcError(null, -32700, "Parse error");
+  }
+
+  const { id, method, params } = body;
+
+  switch (method) {
+    case "initialize":
+      return rpcResult(id, {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "preview-host", version: "0.1.0" },
+      });
+
+    case "notifications/initialized":
+      return new NextResponse(null, { status: 204 });
+
+    case "tools/list":
+      return rpcResult(id, {
+        tools: toolDefinitions.map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema,
+        })),
+      });
+
+    case "tools/call": {
+      const toolName = params?.name as string;
+      const toolArgs = (params?.arguments ?? {}) as Record<string, unknown>;
+      if (!toolName) return rpcError(id, -32602, "Missing tool name");
+      try {
+        const result = await handleToolCall(toolName, toolArgs);
+        return rpcResult(id, result);
+      } catch (err) {
+        return rpcError(id, -32603, err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    default:
+      return rpcError(id, -32601, `Method not found: ${method}`);
   }
 }
